@@ -68,6 +68,7 @@
     "katex": "$katex",
     "workbox-build": {
       "glob": "^14.0.4"
-    }
+    },
+    "hast-util-from-html": "^2.1.0"
   }
 }
