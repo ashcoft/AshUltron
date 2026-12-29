@@ -6,7 +6,7 @@
  * by tests/test_voice_id.py; here we cover what the window does with the answer.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { checkNoAudio, checkOwnerPcm, ignoredNote, isIgnoredNote, isOwnerBlob } from './voiceCheck';
+import { checkNoAudio, checkOwnerPcm, ignoredNote, isIgnoredNote } from './voiceCheck';
 
 const OWNER = { owner: true, short: false };
 
@@ -14,21 +14,9 @@ type FetchArgs = [string, RequestInit];
 
 /** fetch stub that answers `body`, remembering how it was called. */
 function stubFetch(body: unknown) {
-  const mock = vi.fn(async (..._args: FetchArgs) => ({ json: async () => body }));
+  const mock = vi.fn(async (..._args: FetchArgs) => ({ ok: true, json: async () => body }));
   vi.stubGlobal('fetch', mock);
   return mock;
-}
-
-/** OfflineAudioContext stand-in: decodeAudioData hands back `samples` of audio. */
-function stubDecode(samples: number) {
-  vi.stubGlobal(
-    'OfflineAudioContext',
-    class {
-      async decodeAudioData() {
-        return { getChannelData: () => new Float32Array(samples).fill(0.1) };
-      }
-    },
-  );
 }
 
 beforeEach(() => {
@@ -49,7 +37,7 @@ describe('checkOwnerPcm', () => {
     expect(await checkOwnerPcm(pcm, 16000)).toEqual({ owner: false, short: false });
 
     const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe('/v1/ultron/voice/check?rate=16000');
+    expect(url).toBe('/v1/ultron/voice/check?rate=16000&conv=voice');
     expect(init.method).toBe('POST');
     expect(init.body).toBe(pcm);
     expect((init.headers as Record<string, string>)['Content-Type']).toBe('application/octet-stream');
@@ -67,6 +55,17 @@ describe('checkOwnerPcm', () => {
   it('rejects a short clip the server refuses while a yes is pending', async () => {
     stubFetch({ owner: false, score: null, too_short: true });
     expect(await checkOwnerPcm(new Int16Array(3200), 16000)).toEqual({ owner: false, short: true });
+  });
+
+  it('judges a clip the server refuses (e.g. rate too high) like no audio', async () => {
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) =>
+      (init.body as Int16Array).length
+        ? { ok: false, json: async () => ({ detail: 'Sample rate must be between 8000 and 96000 Hz' }) }
+        : { ok: true, json: async () => ({ owner: false, score: null, too_short: true }) },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await checkOwnerPcm(new Int16Array(19200), 192000)).toEqual({ owner: false, short: true });
+    expect(fetchMock.mock.calls[1][0]).toBe('/v1/ultron/voice/check?rate=16000&conv=voice');
   });
 
   it('gives up on a hung server and fails open', async () => {
@@ -94,44 +93,6 @@ describe('checkOwnerPcm', () => {
       }),
     );
     expect(await checkOwnerPcm(new Int16Array(16000), 16000)).toEqual(OWNER);
-  });
-});
-
-describe('isOwnerBlob', () => {
-  it('decodes a recorded utterance to 16 kHz mono and checks it', async () => {
-    const fetchMock = stubFetch({ owner: false, score: 0.05 });
-    stubDecode(16000 * 2); // the recorder's clip, as the decoder sees it
-
-    expect(await isOwnerBlob(new Blob([new Uint8Array(4000)]))).toEqual({ owner: false, short: false });
-
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe('/v1/ultron/voice/check?rate=16000');
-    expect((init.body as Int16Array).length).toBe(16000 * 2); // samples, not seconds
-  });
-
-  it('sends a short clip to the server, which decides (#81)', async () => {
-    // A short "yes" must reach the server: while a yes is pending it refuses it.
-    const fetchMock = stubFetch({ owner: false, score: null, too_short: true });
-    stubDecode(16000 * 0.5);
-
-    expect(await isOwnerBlob(new Blob([new Uint8Array(4000)]))).toEqual({ owner: false, short: true });
-    expect((fetchMock.mock.calls[0][1].body as Int16Array).length).toBe(8000);
-  });
-
-  it('lets the server decide when the clip cannot be decoded', async () => {
-    // Normally that passes; while a yes is pending the server refuses an empty clip.
-    const fetchMock = stubFetch({ owner: false, score: null, too_short: true });
-    vi.stubGlobal(
-      'OfflineAudioContext',
-      class {
-        async decodeAudioData() {
-          throw new Error('not audio');
-        }
-      },
-    );
-
-    expect(await isOwnerBlob(new Blob([new Uint8Array(4000)]))).toEqual({ owner: false, short: true });
-    expect((fetchMock.mock.calls[0][1].body as Int16Array).length).toBe(0);
   });
 });
 

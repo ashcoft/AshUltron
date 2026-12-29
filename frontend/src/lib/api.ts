@@ -1,6 +1,7 @@
 import type { ModelInfo, SavingsData, ServerInfo } from '../types';
 import { serializeToolCallArguments } from './tool-call';
 import { timeZoneHeaders } from './timezone';
+import { getPhonePairKey } from './vault';
 
 // ---------------------------------------------------------------------------
 // Supabase config
@@ -110,12 +111,8 @@ export const authHeaders = (
     typeof localStorage !== 'undefined' ? localStorage.getItem('ultron.owner') : '';
   if (owner) h['X-Ultron-Owner'] = owner;
   // Phone link (Android app only): lets the paired phone reach the PC (lib/phone.ts).
-  try {
-    const phone = JSON.parse(localStorage.getItem('ultron.phone') || '{}').key;
-    if (phone) h['X-Ultron-Phone'] = phone;
-  } catch {
-    /* no link saved */
-  }
+  const phone = getPhonePairKey();
+  if (phone) h['X-Ultron-Phone'] = phone;
   return h;
 };
 
@@ -289,6 +286,18 @@ export async function fetchServerInfo(): Promise<ServerInfo> {
   return res.json();
 }
 
+/** The active brain + local model wiring, for an error report's Diagnostics section. */
+export async function fetchUltronDiagnostics(): Promise<Record<string, unknown> | null> {
+  try {
+    const res = await apiFetch('/v1/ultron/diagnostics');
+    if (!res.ok) return null;
+    const data: unknown = await res.json();
+    return data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+  } catch {
+    return null; // a report must never fail because the diagnostics call did
+  }
+}
+
 export async function checkHealth(): Promise<boolean> {
   if (isTauri()) {
     try {
@@ -376,21 +385,11 @@ export interface SpeechHealth {
   reason?: string;
 }
 
-export async function transcribeAudio(audioBlob: Blob, filename = 'recording.webm'): Promise<TranscriptionResult> {
-  if (isTauri()) {
-    try {
-      const buffer = await audioBlob.arrayBuffer();
-      return await tauriInvoke<TranscriptionResult>('transcribe_audio', {
-        audioData: Array.from(new Uint8Array(buffer)),
-        filename,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(msg || 'Transcription failed');
-    }
-  }
+/** language: what to expect ('en'); left out, Whisper works it out, which takes longer. */
+export async function transcribeAudio(audioBlob: Blob, filename = 'recording.webm', language = ''): Promise<TranscriptionResult> {
   const formData = new FormData();
   formData.append('file', audioBlob, filename);
+  if (language) formData.append('language', language);
   const res = await apiFetch(`/v1/speech/transcribe`, {
     method: 'POST',
     body: formData,

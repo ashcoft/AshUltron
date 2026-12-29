@@ -1,8 +1,9 @@
 """Ultron desktop app: a tray icon that keeps Ultron running in the background
 and always listening for "Ultron".
 
-Run:  .venv\\Scripts\\pythonw.exe -m ultron.ultron_desktop
-(the tray menu can also make it start with Windows).
+Run:  .venv\\Scripts\\pythonw.exe -m ultron.ultron_desktop   (Windows)
+      .venv/bin/python -m ultron.ultron_desktop            (Linux)
+(the tray menu can also make it start at login).
 
 Privacy by design:
 - Microphone audio never leaves this PC. The wake word (openWakeWord) and
@@ -10,8 +11,8 @@ Privacy by design:
   after "Ultron" is sent, as text, to the Ultron server on 127.0.0.1.
 - After a reply Ultron listens for a follow-up for a few seconds only, so
   nearby conversation isn't transcribed and sent to the cloud.
-- "Private voice" in the tray speaks with the offline Windows voice, so reply
-  text isn't sent to Microsoft's online neural voice either.
+- "Private voice" in the tray speaks with the offline Windows voice (espeak-ng on
+  Linux), so reply text isn't sent to Microsoft's online neural voice either.
 - The mic pauses while the HUD page is listening (no double answers), and
   "Listening" in the tray turns it off completely.
 """
@@ -25,6 +26,7 @@ import logging
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -37,8 +39,9 @@ from urllib.parse import urlparse
 import httpx
 import numpy as np
 
-from ultron import voice_id
+from ultron import first_run, voice_id
 from ultron.core.paths import get_config_dir
+from ultron.server.browser_control import LINUX_BROWSERS
 
 ROOT = Path(__file__).resolve().parents[2]
 HOME_DIR = get_config_dir()
@@ -51,11 +54,18 @@ SR = 16000
 CHUNK = 1280  # 80 ms, openWakeWord's frame size
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+IS_WIN = sys.platform == "win32"
+AUTOSTART = (
+    Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    / "autostart"
+    / "ultron.desktop"
+)  # Linux: the freedesktop login-autostart entry
 
 log = logging.getLogger("ultron.desktop")
 
 _DEFAULTS = {
     "listening": True,
+    "ollama_autostart": False,
     "private_voice": False,
     "mic": "",
     "voice": "",  # "" = Ultron voice
@@ -113,8 +123,12 @@ def load_env() -> None:
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
-                if v.strip():
-                    os.environ[k.strip()] = v.strip()
+                v = v.strip()
+                # quoted values lose their quotes, as in serve._load_cloud_env()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                if v:
+                    os.environ[k.strip()] = v
     except OSError:
         log.warning("No key file at %s", KEYS)
 
@@ -175,22 +189,131 @@ def _uses_local_omniroute() -> bool:
     return url.hostname in ("127.0.0.1", "localhost", "::1") and url.port == 20128
 
 
-def ensure_services() -> None:
-    """Start OmniRoute and the Ultron server (hidden) unless already running."""
-    global API, HUD, HUD_PORT
-    out = open(HOME_DIR / "desktop-services.log", "ab")  # noqa: SIM115 -- lives as long as the children
-    if _uses_local_omniroute() and not _port_open(20128):
-        omni = Path(os.environ.get("APPDATA", "")) / "npm" / "omniroute.cmd"
-        log.info("Starting OmniRoute")
-        _CHILDREN.append(
-            subprocess.Popen(
-                [str(omni), "--no-open"],  # nosemgrep
-                cwd=Path.home(),
-                stdout=out,
-                stderr=out,
-                creationflags=NOWIN,
-            )
+def _stt_language() -> str:
+    return os.environ.get("ULTRON_STT_LANGUAGE", "").strip().lower() or "en"
+
+
+def _omniroute_cmd() -> str | None:
+    """OmniRoute's launcher (npm's global install), or None when it isn't installed."""
+    appdata = os.environ.get("APPDATA")
+    if appdata and (npm := Path(appdata) / "npm" / "omniroute.cmd").exists():
+        return str(npm)
+    return shutil.which("omniroute")
+
+
+_LOOPBACK = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+
+
+def _ollama_cmd() -> str | None:
+    """Ollama's launcher: on PATH, or in the folder its installer picks by default —
+    that installer does not always add PATH, and a switch that silently does nothing
+    because of that is worse than no switch."""
+    if found := shutil.which("ollama"):
+        return found
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        exe = Path(local) / "Programs" / "Ollama" / "ollama.exe"
+        if exe.exists():
+            return str(exe)
+    return None
+
+
+def _is_local_ollama(url: str) -> bool:
+    """An Ollama on this PC, which is the only one this program can start."""
+    return urlparse(url).hostname in _LOOPBACK
+
+
+def _ollama_answers(url: str) -> bool:
+    try:
+        return httpx.get(f"{url}/api/tags", timeout=1.5).is_success
+    except httpx.HTTPError:
+        return False
+
+
+def ensure_ollama(url: str, enabled: bool, out) -> str | None:  # noqa: ANN001
+    """Start Ollama for the local model, when the user asked for it. Returns a plain
+    problem for the tray, or None.
+
+    Off unless desktop.json says so: Ultron starting a service nobody asked for is
+    indistinguishable from a fault. It is already on for most Windows installs —
+    Ollama's own installer adds itself to the Run key — so this matters for the PCs
+    where it was turned off, or installed from a zip."""
+    if not enabled or _ollama_answers(url):
+        return None
+    if not _is_local_ollama(url):
+        log.info("Ollama is at %s, another machine: not starting it here", url)
+        return None
+    cmd = _ollama_cmd()
+    if cmd is None:
+        log.warning("Ollama isn't installed, so the local model can't be started")
+        return (
+            "Ollama isn't installed: the local model needs https://ollama.com/download"
         )
+    log.info("Starting Ollama")
+    if _spawn("Ollama", [cmd, "serve"], out, Path.home()) is None:
+        return "Ollama didn't start: the local model stays off until it does"
+    return None
+
+
+def _ultron_cmd() -> list[str]:
+    """Runs Ultron's CLI: never ultron.exe, which Smart App Control blocks (#46).
+    Windows keeps its fixed venv path; elsewhere the running interpreter is the venv's."""
+    exe = str(ROOT / ".venv" / "Scripts" / "python.exe") if IS_WIN else sys.executable
+    return [exe, "-m", "ultron.cli"]
+
+
+def _spawn(what: str, cmd: list[str], out, cwd: Path) -> subprocess.Popen | None:  # noqa: ANN001
+    """Start a hidden background service. A failure is logged and returns None: one
+    service that can't start must not stop the others (or the tray) from coming up."""
+    try:
+        proc = subprocess.Popen(
+            cmd,  # nosemgrep
+            cwd=cwd,
+            stdout=out,
+            stderr=out,
+            creationflags=NOWIN,
+        )
+    except OSError as e:
+        log.error("Could not start %s (%s): %s", what, cmd[0], e)
+        return None
+    _CHILDREN.append(proc)
+    return proc
+
+
+def ensure_services() -> list[str]:
+    """Start OmniRoute and the Ultron server (hidden) unless already running.
+
+    Never raises for a service that can't start. Each one is logged and returned as a
+    short, plain problem, so the app still comes up (on the local model if need be)
+    and can say what is wrong."""
+    global API, HUD, HUD_PORT
+    problems: list[str] = []
+    out = open(HOME_DIR / "desktop-services.log", "ab")  # noqa: SIM115 -- lives as long as the children
+    want_omni = _uses_local_omniroute() and not _port_open(20128)
+    if want_omni:
+        omni = _omniroute_cmd()
+        if omni is None:
+            log.warning(
+                "OmniRoute isn't installed and no ULTRON_PROVIDER is set, so Ultron "
+                "answers from the local model only. Run '%s' to pick a cloud "
+                "provider, or install OmniRoute (npm install -g omniroute).",
+                first_run.SETUP_HINT,
+            )
+            problems.append("No cloud brain set up: answering from the local model")
+            want_omni = False
+        else:
+            log.info("Starting OmniRoute")
+            if _spawn("OmniRoute", [omni, "--no-open"], out, Path.home()) is None:
+                problems.append(
+                    "OmniRoute didn't start: answering from the local model"
+                )
+                want_omni = False
+    # Before the server, so the first reply already has a model to fall back to.
+    problem = ensure_ollama(
+        first_run.ollama_url(), bool(load_settings().get("ollama_autostart")), out
+    )
+    if problem:
+        problems.append(problem)
     port = _api_port()
     API = f"http://127.0.0.1:{port}"
     HUD_PORT = _pick_port(5173, _is_hud, "ULTRON_HUD_PORT")
@@ -204,43 +327,43 @@ def ensure_services() -> None:
     # The server runs straight from Ultron's own Python: `ultron gui` would start it
     # through `uv`, which isn't installed everywhere ("uv is required"), so the HUD
     # alone goes through `ultron gui --no-server`.
+    server = None
     if not _port_open(port):
         log.info("Starting Ultron server")
-        _CHILDREN.append(
-            subprocess.Popen(
-                [str(ROOT / ".venv" / "Scripts" / "python.exe"), "-m", "ultron.cli"]
-                + ["serve", "--port", str(port)],
-                cwd=ROOT,
-                stdout=out,
-                stderr=out,
-                creationflags=NOWIN,
-            )
+        server = _spawn(
+            "the Ultron server",
+            [*_ultron_cmd(), "serve", "--port", str(port)],
+            out,
+            ROOT,
         )
+        if server is None:
+            problems.append("The Ultron server didn't start")
+            return problems
     if not _is_hud(HUD_PORT):
         log.info("Starting Ultron HUD")
-        _CHILDREN.append(
-            subprocess.Popen(
-                [
-                    str(ROOT / ".venv" / "Scripts" / "ultron.exe"),
-                    "gui",
-                    "--no-browser",
-                    "--no-server",
-                    "--api-port",
-                    str(port),
-                    "--frontend-port",
-                    str(HUD_PORT),
-                ],
-                cwd=ROOT,
-                stdout=out,
-                stderr=out,
-                creationflags=NOWIN,
-            )
-        )
+        hud_cmd = [*_ultron_cmd(), "gui", "--no-browser", "--no-server"]
+        hud_cmd += ["--api-port", str(port)]
+        hud_cmd += ["--frontend-port", str(HUD_PORT)]
+        if _spawn("the Ultron HUD", hud_cmd, out, ROOT) is None:
+            problems.append("The Ultron window (HUD) didn't start")
     for _ in range(180):
-        if (not _uses_local_omniroute() or _port_open(20128)) and _port_open(port):
-            return
+        if server is not None and server.poll() is not None:
+            log.error(
+                "The Ultron server stopped while starting (exit code %s); "
+                "its output is in desktop-services.log",
+                server.returncode,
+            )
+            problems.append("The Ultron server stopped while starting")
+            return problems
+        if (not want_omni or _port_open(20128)) and _port_open(port):
+            return problems
         time.sleep(1)
     log.warning("Services did not come up in time")
+    if not _port_open(port):
+        problems.append("The Ultron server didn't come up within 3 minutes")
+    else:
+        problems.append("OmniRoute didn't come up within 3 minutes")
+    return problems
 
 
 def stop_server() -> None:
@@ -276,6 +399,16 @@ def stop_services() -> None:
 
 
 def set_autostart(on: bool) -> None:
+    if not IS_WIN:
+        if on:
+            AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
+            AUTOSTART.write_text(
+                "[Desktop Entry]\nType=Application\nName=Ultron\n"
+                f'Exec="{sys.executable}" -m ultron.ultron_desktop\n'
+            )
+        else:
+            AUTOSTART.unlink(missing_ok=True)
+        return
     import winreg
 
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
@@ -292,6 +425,8 @@ def set_autostart(on: bool) -> None:
 
 
 def autostart_on() -> bool:
+    if not IS_WIN:
+        return AUTOSTART.is_file()
     import winreg
 
     try:
@@ -315,6 +450,25 @@ def report_state(state: str) -> None:
             pass
 
     threading.Thread(target=post, daemon=True).start()
+
+
+def owner_voice(audio: np.ndarray) -> bool:
+    """Ask the server whether the owner said this. Unlike the local voice_id check,
+    it refuses a clip too short to judge while a send or PC action waits for a yes (#81)."""
+    pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+    try:
+        r = httpx.post(
+            f"{API}/v1/ultron/voice/check",
+            params={"rate": SR, "conv": "desktop"},
+            content=pcm,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=5,
+        )
+        r.raise_for_status()
+        return r.json().get("owner") is not False
+    except Exception as exc:
+        log.warning("Voice check failed, checking locally: %s", exc)
+        return voice_id.is_owner(audio)
 
 
 # -- voice out ------------------------------------------------------------------------
@@ -360,7 +514,8 @@ class Mouth:
         threading.Thread(target=self._loop, daemon=True, name="ultron-mouth").start()
 
     def say(self, text: str) -> None:
-        if re.search(r"[a-z0-9]", text, re.I):
+        # A letter or digit in any script: Russian or Hindi replies were dropped (#160).
+        if re.search(r"[^\W_]", text):
             self.q.put((self.gen, text))
 
     def stop(self) -> None:
@@ -388,6 +543,21 @@ class Mouth:
         return ultron_voice.synth(text, self.s.get("voice") or None)
 
     def _local(self, text: str, gen: int) -> None:
+        if not IS_WIN:
+            espeak = shutil.which("espeak-ng") or shutil.which("espeak")
+            if not espeak:
+                log.warning("No offline voice: install espeak-ng")
+                return
+            # text on stdin, so a reply starting with "-" is never read as a flag
+            p = subprocess.Popen([espeak], stdin=subprocess.PIPE)
+            p.stdin.write(text.encode())
+            p.stdin.close()
+            while p.poll() is None:
+                if gen != self.gen:
+                    p.terminate()
+                    return
+                time.sleep(0.1)
+            return
         import comtypes.client
 
         if self._sapi is None:
@@ -413,10 +583,12 @@ class Mouth:
             self.ready.put((gen, text, audio))
 
     def _loop(self) -> None:
-        import comtypes
         import sounddevice as sd
 
-        comtypes.CoInitialize()
+        if IS_WIN:
+            import comtypes
+
+            comtypes.CoInitialize()
         while True:
             gen, text, audio = self.ready.get()
             if gen != self.gen:
@@ -467,10 +639,17 @@ class Brain:
         self.mouth = mouth
         self.history: list[dict] = []
 
+    @classmethod
+    def system_prompt(cls) -> str:
+        reply_language = os.environ.get("ULTRON_REPLY_LANGUAGE", "").strip()
+        if not reply_language:
+            return cls.SYSTEM
+        return f"{cls.SYSTEM} Always reply in {reply_language}, whatever language the request is in."
+
     def ask(self, text: str, on_text=None) -> str:
         self.history.append({"role": "user", "content": text})
         messages = [
-            {"role": "system", "content": self.SYSTEM},
+            {"role": "system", "content": self.system_prompt()},
             {"role": "user", "content": "Who are you, and are you made by NVIDIA?"},
             {
                 "role": "assistant",
@@ -485,7 +664,11 @@ class Brain:
                 "POST",
                 f"{API}/v1/ultron/reply/stream",
                 timeout=180,
-                json={"conversation_id": "desktop", "messages": messages},
+                json={
+                    "conversation_id": "desktop",
+                    "messages": messages,
+                    "spoken": True,
+                },
             ) as r:
                 r.raise_for_status()
                 for delta in r.iter_text():
@@ -510,10 +693,19 @@ class Brain:
 # -- ears ------------------------------------------------------------------------------------
 
 
+def _mic_api() -> int:
+    """The audio API whose mics are listed: MME on Windows, PortAudio's default elsewhere."""
+    import sounddevice as sd
+
+    if not IS_WIN:
+        return sd.default.hostapi
+    return next(i for i, h in enumerate(sd.query_hostapis()) if h["name"] == "MME")
+
+
 def pick_mic(wanted: str) -> int | None:
     import sounddevice as sd
 
-    mme = next(i for i, h in enumerate(sd.query_hostapis()) if h["name"] == "MME")
+    mme = _mic_api()
     mics = [
         (i, d["name"])
         for i, d in enumerate(sd.query_devices())
@@ -536,7 +728,7 @@ def pick_mic(wanted: str) -> int | None:
 def list_mics() -> list[str]:
     import sounddevice as sd
 
-    mme = next(i for i, h in enumerate(sd.query_hostapis()) if h["name"] == "MME")
+    mme = _mic_api()
     return [
         d["name"]
         for d in sd.query_devices()
@@ -716,7 +908,7 @@ class Ears:
         # ("bug boundary"). For more accuracy set ULTRON_DESKTOP_STT=small (about 4x slower on CPU).
         segs, _ = stt.transcribe(
             audio,
-            language="en",
+            language=_stt_language(),
             beam_size=5,
             vad_filter=True,
             initial_prompt=_STT_HINTS,
@@ -730,7 +922,7 @@ class Ears:
                 self.app.mouth.say("Yes, sir?")
                 self.app.conversing = True
             return
-        if not voice_id.is_owner(audio):
+        if not owner_voice(audio):
             log.info("Ignored: not the owner's voice")
             return
         if _LEARN.search(text):
@@ -748,23 +940,35 @@ class Ears:
 
 # -- HUD window + floating widget ------------------------------------------------------------------
 
-EDGE = next(
-    (
-        p
-        for p in (
-            Path(os.environ.get("ProgramFiles(x86)", ""))
-            / "Microsoft/Edge/Application/msedge.exe",
-            Path(os.environ.get("ProgramFiles", ""))
-            / "Microsoft/Edge/Application/msedge.exe",
-        )
-        if p.is_file()
-    ),
-    None,
-)
+
+def _find_browser() -> Path | None:
+    """Edge on Windows, else the first Chromium-family browser on PATH."""
+    return next(
+        (
+            p
+            for p in (
+                Path(os.environ.get("ProgramFiles(x86)", ""))
+                / "Microsoft/Edge/Application/msedge.exe",
+                Path(os.environ.get("ProgramFiles", ""))
+                / "Microsoft/Edge/Application/msedge.exe",
+            )
+            if p.is_file()
+        ),
+        None,
+    ) or next(  # Linux: any Chromium-family browser can open the HUD as an app window
+        (Path(p) for n in LINUX_BROWSERS if not IS_WIN and (p := shutil.which(n))),
+        None,
+    )
+
+
+EDGE = _find_browser()
+_HUD_PROC: list[subprocess.Popen] = []  # Linux: the HUD's own browser instance
 
 
 def _hud_window() -> int:
     """The open HUD app window (Edge, titled just "Ultron"), or 0."""
+    if not IS_WIN:
+        return 0
     from ctypes import wintypes
 
     user32, found = ctypes.windll.user32, []
@@ -782,41 +986,96 @@ def _hud_window() -> int:
     return found[0] if found else 0
 
 
+_HUD_LAUNCH_LOCK = threading.Lock()
+
+
+def _focus_hud() -> bool:
+    """Bring an existing HUD window to the front, returning True if one was found."""
+    hwnd = _hud_window()
+    if not hwnd:
+        return False
+    user32 = ctypes.windll.user32
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    # Windows only lets a background app raise a window right after a key press.
+    user32.keybd_event(0x12, 0, 0, 0)  # Alt down
+    user32.keybd_event(0x12, 0, 2, 0)  # Alt up
+    user32.SetForegroundWindow(hwnd)
+    return True
+
+
+def _acquire_hud_launch_guard() -> int | None:
+    """Acquire an in-process lock and Windows named mutex so only one HUD launch runs at once."""
+    if not _HUD_LAUNCH_LOCK.acquire(blocking=False):
+        return None
+    if sys.platform != "win32":
+        return 0
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = k32.CreateMutexW(None, False, "Local\\UltronHudOpening")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        if handle:
+            k32.CloseHandle(handle)
+        _HUD_LAUNCH_LOCK.release()
+        return None
+    return handle
+
+
+def _release_hud_launch_guard(handle: int) -> None:
+    try:
+        if sys.platform == "win32" and handle:
+            ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(handle)
+    finally:
+        _HUD_LAUNCH_LOCK.release()
+
+
 def open_hud() -> None:
     """Open the HUD in its own app window (no tabs, no address bar) once the web server
     is up, or bring the one already open to the front."""
-    if hwnd := _hud_window():
-        user32 = ctypes.windll.user32
-        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        # Windows only lets a background app raise a window right after a key press.
-        user32.keybd_event(0x12, 0, 0, 0)  # Alt down
-        user32.keybd_event(0x12, 0, 2, 0)  # Alt up
-        user32.SetForegroundWindow(hwnd)
+    if _focus_hud():
+        return
+    # shortcut: Linux can't raise the open HUD (Wayland forbids it), so it just stays put.
+    if _HUD_PROC and _HUD_PROC[0].poll() is None:
+        return
+    guard = _acquire_hud_launch_guard()
+    if guard is None:
         return
 
     def go():
-        # Wait for Ultron's own HUD. Another app (e.g. a different vite site) may hold
-        # the default port, so check the page itself, not just that the port is open.
-        url = HUD
-        for _ in range(120):
-            env = os.environ.get("ULTRON_HUD_PORT", "")
-            ports = [int(env)] if env.isdigit() else range(5173, 5183)
-            port = next((p for p in ports if _is_hud(p)), None)
-            if port:
-                url = (
-                    f"http://localhost:{port}/ultron?app=1"  # app=1: the page can float
-                )
-                break
-            time.sleep(1)
-        if EDGE:  # fixed exe paths, arg lists, no shell (semgrep false positive)
-            subprocess.Popen(
-                [str(EDGE), f"--app={url}", "--window-size=1280,820"],  # nosemgrep
-                creationflags=NOWIN,
-            )
-        else:
-            webbrowser.open(url)
+        try:
+            # Wait for Ultron's own HUD. Another app (e.g. a different vite site) may hold
+            # the default port, so check the page itself, not just that the port is open.
+            url = HUD
+            for _ in range(120):
+                env = os.environ.get("ULTRON_HUD_PORT", "")
+                ports = [int(env)] if env.isdigit() else range(5173, 5183)
+                port = next((p for p in ports if _is_hud(p)), None)
+                if port:
+                    url = f"http://localhost:{port}/ultron?app=1"  # app=1: the page can float
+                    break
+                time.sleep(1)
+            if _focus_hud():
+                return
+            if EDGE:  # fixed exe paths, arg lists, no shell (semgrep false positive)
+                args = [str(EDGE), f"--app={url}", "--window-size=1280,820"]
+                if not IS_WIN:  # own profile = own process, so we can tell it is open
+                    args.append(f"--user-data-dir={HOME_DIR / 'hud-browser'}")
+                _HUD_PROC[:] = [
+                    subprocess.Popen(args, creationflags=NOWIN)  # nosemgrep
+                ]
+            else:
+                webbrowser.open(url)
+            # Keep the guard briefly until Edge creates its window so rapid clicks don't duplicate it.
+            for _ in range(20):
+                if _hud_window():
+                    break
+                time.sleep(0.25)
+        finally:
+            _release_hud_launch_guard(guard)
 
-    threading.Thread(target=go, daemon=True, name="ultron-open-hud").start()
+    try:
+        threading.Thread(target=go, daemon=True, name="ultron-open-hud").start()
+    except BaseException:
+        _release_hud_launch_guard(guard)
+        raise
 
 
 _HUD_RECT: list[int] = []  # where the HUD window was before it floated
@@ -825,6 +1084,8 @@ _HUD_RECT: list[int] = []  # where the HUD window was before it floated
 def float_hud(on: bool) -> None:
     """Vision mode while Ultron works on the PC: shrink the HUD window to a small camera
     that stays on top of every app (drag it by its title bar), then put it back."""
+    if not IS_WIN:  # shortcut: Wayland can't pin or move another app's window
+        return
     from ctypes import wintypes
 
     user32, hwnd = ctypes.windll.user32, _hud_window()
@@ -860,7 +1121,12 @@ def orb_frames(state: str, size: int):
     """The floating orb: loops rendered from the HUD's v3 neural orb (scripts/make_widget_orb.py)."""
     from PIL import Image, ImageOps, ImageSequence
 
-    look = {"follow": "hearing", "starting": "idle", "paused": "idle"}.get(state, state)
+    look = {
+        "follow": "hearing",
+        "starting": "idle",
+        "paused": "idle",
+        "failed": "error",
+    }.get(state, state)
     frames = []
     with Image.open(Path(__file__).with_name("widget_orb") / f"{look}.webp") as im:
         for f in ImageSequence.Iterator(im):
@@ -891,7 +1157,7 @@ def widget_label_font(size: int) -> tuple[str, int, str]:
 class Widget:
     """Small always-on-top orb: dim when idle, bright while you talk to Ultron. Click = open Ultron, drag = move."""
 
-    KEY = "#010203"  # this colour is see-through on Windows
+    KEY = "#010203"  # this colour is see-through on Windows (a dark square on Linux)
     ALPHA = {
         "idle": 0.9,
         "follow": 1.0,
@@ -901,6 +1167,7 @@ class Widget:
         "paused": 0.55,
         "error": 0.9,
         "starting": 0.6,
+        "failed": 0.9,
     }
     ACTIVE = ("hearing", "thinking", "speaking", "follow")
     SIZE = 96
@@ -909,16 +1176,19 @@ class Widget:
         import tkinter as tk
 
         self.app = app
-        self.SIZE = round(
-            96 * ctypes.windll.user32.GetDpiForSystem() / 96
-        )  # same look at any display scale
         self.root = tk.Tk()
         self.root.withdraw()
+        dpi = (
+            ctypes.windll.user32.GetDpiForSystem()
+            if IS_WIN
+            else self.root.winfo_fpixels("1i")
+        )
+        self.SIZE = round(96 * dpi / 96)  # same look at any display scale
         self.win = tk.Toplevel(self.root)
         self.win.overrideredirect(True)
-        self.win.attributes(
-            "-topmost", True, "-transparentcolor", self.KEY, "-alpha", 0.4
-        )
+        self.win.attributes("-topmost", True, "-alpha", 0.4)
+        if IS_WIN:  # Tk has no see-through colour on X11
+            self.win.attributes("-transparentcolor", self.KEY)
         self.win.configure(bg=self.KEY)
         self.LABEL_H = round(self.SIZE * 0.3)
         self.canvas = tk.Canvas(
@@ -943,8 +1213,11 @@ class Widget:
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         x, y = app.s.get("widget_pos") or (sw - self.SIZE - 24, sh - self.SIZE - 90)
         # keep it on screen, counting every monitor (the virtual desktop)
-        m = ctypes.windll.user32.GetSystemMetrics
-        vx, vy, vw, vh = m(76), m(77), m(78), m(79)
+        if IS_WIN:
+            m = ctypes.windll.user32.GetSystemMetrics
+            vx, vy, vw, vh = m(76), m(77), m(78), m(79)
+        else:  # the X screen already spans every monitor
+            vx, vy, vw, vh = 0, 0, sw, sh
         x, y = (
             min(max(vx, x), vx + vw - self.SIZE),
             min(max(vy, y), vy + vh - self.SIZE),
@@ -966,13 +1239,15 @@ class Widget:
                     "thinking",
                     "follow",
                     "error",
+                    "failed",
                 ):
                     self.pil[st] = orb_frames(st, self.SIZE)
             except Exception:
                 log.exception("Orb rendering failed")
 
         threading.Thread(target=render, daemon=True, name="ultron-orb").start()
-        self._pill_init(tk, sw)
+        if IS_WIN:  # Pilot (and its pill) is Windows-only for now
+            self._pill_init(tk, sw)
         self.menu = tk.Menu(self.win, tearoff=0)
         self.menu.add_command(label="Open Ultron", command=open_hud)
         self.menu.add_command(label="Hide this widget", command=app.toggle_widget)
@@ -1053,7 +1328,8 @@ class Widget:
         if self.app.done:
             self.root.destroy()
             return
-        self._pill_frame()
+        if IS_WIN:
+            self._pill_frame()
         state = self.app.state or "starting"
         visible = self.app.s.get("widget", True)
         if visible != self.shown:
@@ -1095,6 +1371,16 @@ class UltronApp:
         "paused": (110, 110, 110),
         "error": (180, 0, 200),
         "starting": (110, 110, 110),
+        "failed": (180, 0, 200),
+    }
+    # One line per brain mode from /v1/ultron/brain, for the tray tooltip and menu. What
+    # "local" proves is who answers, not that nothing at all leaves: a vision question
+    # still posts its frame to a cloud key when one is set, so the words claim only this.
+    MODES = {
+        "local": "local (this PC answers)",
+        "hybrid": "hybrid (cloud, then local)",
+        "cloud": "cloud",
+        "none": "no brain (see desktop.log)",
     }
     TIPS = {
         "idle": 'Ultron: say "Ultron"',
@@ -1105,6 +1391,7 @@ class UltronApp:
         "paused": "Ultron: microphone off",
         "error": "Ultron: microphone problem (see desktop.log)",
         "starting": "Ultron: starting up",
+        "failed": "Ultron: couldn't start (see desktop.log)",
     }
 
     def __init__(self):
@@ -1118,6 +1405,8 @@ class UltronApp:
         self.pilot_info = {"step": 0, "since": 0.0, "took": 0.0}
         self.conversing = False
         self.state = ""
+        self.mode = ""  # "local" / "hybrid" / "cloud" / "none", from the server
+        self.mode_checked = 0.0
         self.icon = None
         self.done = False
 
@@ -1136,14 +1425,35 @@ class UltronApp:
         self.state = state
         report_state(state)
         self.icon.icon = self._image(self.COLORS[state])
-        self.icon.title = self.TIPS[state]
+        self._retitle()
+
+    def _retitle(self) -> None:
+        """The tooltip says both what it is doing and where the answers come from: the
+        second half is what tells a user with a dead key that the PC is answering."""
+        if self.icon is None:
+            return
+        tip = self.TIPS.get(self.state or "starting", "Ultron")
+        word = self.MODES.get(self.mode)
+        self.icon.title = f"{tip} · {word}" if word else tip
+
+    def _read_mode(self) -> None:
+        try:
+            d = httpx.get(f"{API}/v1/ultron/brain", timeout=5).json()
+        except Exception:
+            return
+        mode = d.get("mode") if isinstance(d, dict) else None
+        if mode in self.MODES and mode != self.mode:
+            self.mode = mode
+            self._retitle()
 
     def _events(self) -> None:
         """Speak reminders / morning brief and pause while the HUD listens."""
         vision = False
+        # one client: httpx.get sets up TLS each time, which cost 12% of a core while idle
+        client = httpx.Client()
         while True:
             try:
-                d = httpx.get(
+                d = client.get(
                     f"{API}/v1/ultron/events", params={"client": "desktop"}, timeout=5
                 ).json()
                 self.hud_listening = bool(d.get("hud_listening"))
@@ -1157,6 +1467,9 @@ class UltronApp:
                 }
                 if d.get("restart_at", 0) > self.started:  # "Ultron, restart yourself"
                     self._restart()
+                if self.mode_checked < time.time() - 30:
+                    self.mode_checked = time.time()
+                    self._read_mode()
                 for ev in d.get("events", []):
                     if (
                         time.time() - ev.get("ts", 0) < 600
@@ -1236,11 +1549,21 @@ class UltronApp:
                 self._toggle("private_voice"),
                 checked=lambda _i: self.s["private_voice"],
             ),
+            Item(
+                lambda _i: f"Brain: {self.MODES.get(self.mode, 'checking…')}",
+                lambda *_: None,
+                enabled=False,
+            ),
             Item("Microphone", pystray.Menu(*mics)),
             Item(
-                "Start with Windows",
+                "Start with Windows" if IS_WIN else "Start at login",
                 lambda *_: set_autostart(not autostart_on()),
                 checked=lambda _i: autostart_on(),
+            ),
+            Item(
+                "Start Ollama with Ultron",
+                lambda *_: self._toggle_ollama(),
+                checked=lambda _i: bool(self.s.get("ollama_autostart", False)),
             ),
             Item(
                 "Pilot mode (I drive the PC)",
@@ -1257,6 +1580,23 @@ class UltronApp:
             Item("Quit Ultron", self.quit),
         )
 
+    def _toggle_ollama(self) -> None:
+        """Keep the local model's server running while Ultron runs.
+
+        Switching it on starts Ollama at once: a switch that says yes and then does
+        nothing until the next restart is a worse answer than no switch at all."""
+        self.s["ollama_autostart"] = not self.s.get("ollama_autostart", False)
+        save_settings(self.s)
+        if not self.s["ollama_autostart"]:
+            return
+        url = first_run.ollama_url()
+        if _ollama_answers(url):
+            self.notify(f"Ollama is already running at {url}.")
+            return
+        with open(HOME_DIR / "desktop-services.log", "ab") as out:
+            problem = ensure_ollama(url, True, out)
+        self.notify(problem or f"Starting Ollama at {url}.")
+
     def toggle_widget(self) -> None:
         self.s["widget"] = not self.s.get("widget", True)
         save_settings(self.s)
@@ -1267,9 +1607,32 @@ class UltronApp:
         self.done = True
         icon.stop()
 
+    def notify(self, text: str) -> None:
+        """A Windows notification from the tray icon (best effort)."""
+        try:
+            self.icon.notify(text, "Ultron")
+        except Exception:
+            log.debug("Notification failed", exc_info=True)
+
     def _boot(self) -> None:
         self.set_state("starting")
-        ensure_services()
+        try:
+            problems = ensure_services()
+        except Exception:
+            log.exception("Ultron couldn't start its services")
+            problems = ["Ultron couldn't start its services"]
+        if not _port_open(int(API.rsplit(":", 1)[1])):
+            # No brain to talk to: listening would only fail. Stay in the tray so the
+            # user sees the problem and can Quit; the details are in desktop.log.
+            log.error("Ultron isn't running: %s", "; ".join(problems) or "no server")
+            self.set_state("failed")
+            self.notify(
+                (problems[0] if problems else "The Ultron server isn't running")
+                + ". Details are in desktop.log."
+            )
+            return
+        if problems:
+            self.notify(". ".join(problems) + ".")
         # Online as soon as the brain answers; the voice models keep loading in the background.
         self.set_state("idle")
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
@@ -1279,6 +1642,9 @@ class UltronApp:
     def run(self) -> None:
         import pystray
 
+        # Linux: open Tk before the tray starts. Tk holds the GIL while it connects to X,
+        # and pystray grabs the whole X server for a moment: together they deadlock.
+        widget = None if IS_WIN else Widget(self)
         self.icon = pystray.Icon(
             "ultron",
             self._image(self.COLORS["starting"]),
@@ -1287,7 +1653,12 @@ class UltronApp:
         )
         threading.Thread(target=self._boot, daemon=True, name="ultron-boot").start()
         self.icon.run_detached()  # tray runs in the background; the widget needs the main thread
-        Widget(self).run()
+        (widget or Widget(self)).run()
+        if self.done:
+            # Daemon threads still hold native PortAudio/ctranslate2/COM state; Py_FinalizeEx
+            # crashes with 0xc0000374 on Windows, causing watchdog() to restart after Quit.
+            logging.shutdown()
+            os._exit(0)
 
 
 def watchdog() -> None:
@@ -1313,6 +1684,26 @@ def watchdog() -> None:
         time.sleep(3)
 
 
+_LOCK: list = []  # Linux: the open lock file, held while the app runs
+
+
+def already_running() -> bool:
+    """True when another copy of the desktop app holds the lock."""
+    if IS_WIN:
+        ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\UltronDesktop")
+        return ctypes.windll.kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+    import fcntl
+
+    f = open(HOME_DIR / "desktop.lock", "w")  # noqa: SIM115 -- held until exit
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return True
+    _LOCK.append(f)
+    return False
+
+
 def main() -> None:
     HOME_DIR.mkdir(exist_ok=True)
     logging.basicConfig(
@@ -1325,8 +1716,7 @@ def main() -> None:
         watchdog()
         return
     # One copy only (a second one would answer every question twice).
-    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\UltronDesktop")
-    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    if already_running():
         if "--open" in sys.argv:  # already running: the shortcut just opens the window
             open_hud()
             time.sleep(3)

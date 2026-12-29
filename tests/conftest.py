@@ -5,11 +5,16 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
+# As desktop_control sets it: some tests import uiautomation first, and a thread's COM
+# mode can't change afterwards.
+sys.coinit_flags = 0
 
 # Set BEFORE importing ultron.core.config: DEFAULT_CONFIG_DIR /
 # DEFAULT_CONFIG_PATH are resolved once at import time (the install-script
@@ -391,3 +396,16 @@ def _testclient_is_local():
     phone_link.LOCAL_HOSTS.add("testserver")
     yield
     phone_link.LOCAL_HOSTS.discard("testserver")
+
+
+@pytest.fixture(autouse=True)
+def _reset_omniroute_cooldown():
+    """Clear ultron_brain's dead-OmniRoute cooldown between tests so an
+    unmocked ConnectError in one test never skips OmniRoute in a later test."""
+    mod = sys.modules.get("ultron.server.ultron_brain")
+    if mod is not None:
+        mod._OMNIROUTE_DOWN_UNTIL = 0.0
+    yield
+    mod = sys.modules.get("ultron.server.ultron_brain")
+    if mod is not None:
+        mod._OMNIROUTE_DOWN_UNTIL = 0.0
