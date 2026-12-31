@@ -67,9 +67,11 @@
   "overrides": {
     "katex": "$katex",
     "workbox-build": {
-      "glob": "^14.0.4"
+      "glob": "^15.0.20"
     },
     "hast-util-from-html": "^2.1.0",
-    "es-toolkit": "1.53.1"
+    "es-toolkit": "1.53.1",
+    "minimatch": "^11.0.31",
+    "@isaacs/nonrecursive-glob-match": "^1.1.14"
   }
 }
